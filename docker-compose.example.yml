@@ -1,0 +1,33 @@
+# Example: serve the KVM console for an AMI MegaRAC BMC (ASRock Rack,
+# single-port firmware) with IVTP power control.
+#
+# Copy to docker-compose.yml, fill in the credentials (or put them in a
+# .env file next to it — never commit real credentials), then:
+#   docker compose up -d
+# and open http://localhost:6080/
+#
+# See docs/docker.md for the full environment-variable reference.
+
+services:
+  kvm:
+    build: .
+    image: megarac-spx-console
+    restart: unless-stopped
+    ports:
+      - "6080:6080"
+    environment:
+      IPMI_HOST: "10.15.203.179"   # BMC address
+      IPMI_USER: "admin"
+      IPMI_PASSWORD: "${IPMI_PASSWORD:?set IPMI_PASSWORD in .env}"
+      KVM_POWER: "ivtp"            # power control over the KVM session
+      KVM_SINGLEPORT: "auto"       # follow the jnlp -singleportenabled
+      # Only needed when the BMC is reachable through HTTP CONNECT
+      # proxies (chained outermost-first):
+      # KVM_PROXY: "proxy1:3130,proxy2:8765"
+    # Alternative to web login: serve a session from a saved JViewer
+    # .jnlp file. Mount it read-only and point KVM_JNLP at it; the
+    # IPMI_USER/IPMI_PASSWORD lines are then unnecessary.
+    # volumes:
+    #   - ./jviewer.jnlp:/config/jviewer.jnlp:ro
+    # environment:
+    #   KVM_JNLP: "/config/jviewer.jnlp"
