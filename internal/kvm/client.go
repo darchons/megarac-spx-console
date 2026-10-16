@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"rd450x-console/internal/kvm/codec"
@@ -39,6 +40,13 @@ type Client struct {
 
 	legacy     bool // older JViewer validation flow (no keepalive/reconnect)
 	ownSession bool // we minted the web session, so Close logs it out
+
+	// IVTP power (types 34/35/36): one-shot response waiters by opcode,
+	// plus the last observed power state. See power.go.
+	powerMu      sync.Mutex
+	powerWaiters map[uint16]chan uint16
+	powerOn      atomic.Bool
+	powerKnown   atomic.Bool
 
 	OnFrame FrameFunc // optional; invoked on each decoded frame
 }
@@ -370,13 +378,23 @@ func (c *Client) readLoop() error {
 				frame = frame[:0]
 			}
 
+		case opPowerStatus, opPowerControlResp:
+			// The payload (if any) is informational; the verdict/state is
+			// in the header status field. Consume the body, then deliver.
+			if h.Size > 0 {
+				if _, err := c.r.Discard(int(h.Size)); err != nil {
+					return err
+				}
+			}
+			c.deliverPower(h.Type, h.Status)
+
 		default:
 			if h.Size > 0 {
 				if _, err := c.r.Discard(int(h.Size)); err != nil {
 					return err
 				}
 			}
-			// TODO(kvm): dispatch control messages (power, LED, encryption...).
+			// TODO(kvm): dispatch control messages (LED, encryption...).
 		}
 	}
 }

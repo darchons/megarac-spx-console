@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 
 	"rd450x-console/internal/config"
 	"rd450x-console/internal/kvm/codec"
@@ -17,6 +18,61 @@ import (
 // powerControl adapts *power.Controller to webui.ControlHandler, mapping the
 // toolbar's string actions onto typed chassis-control commands.
 type powerControl struct{ c *power.Controller }
+
+// ivtpPowerControl is a webui.ControlHandler that drives chassis power
+// in-band over the live KVM session (IVTP types 34/35/36, see power.go).
+// Like the HID sink it is late-binding: the BMC client publishes itself
+// once connected, and calls before that fail politely.
+type ivtpPowerControl struct {
+	mu sync.Mutex
+	cl *Client
+}
+
+func (p *ivtpPowerControl) setClient(c *Client) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cl = c
+}
+
+func (p *ivtpPowerControl) client() (*Client, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cl == nil {
+		return nil, fmt.Errorf("ivtp power: KVM session not connected yet")
+	}
+	return p.cl, nil
+}
+
+func (p *ivtpPowerControl) Power(ctx context.Context, action string) error {
+	cl, err := p.client()
+	if err != nil {
+		return err
+	}
+	var a PowerAction
+	switch action {
+	case "on":
+		a = PowerOn
+	case "off":
+		a = PowerOffImmediate
+	case "acpi":
+		a = PowerSoftReset
+	case "reset":
+		a = PowerHardReset
+	case "cycle":
+		a = PowerCycle
+	default:
+		return fmt.Errorf("ivtp power: unknown action %q", action)
+	}
+	return cl.PowerControl(ctx, a)
+}
+
+func (p *ivtpPowerControl) PowerStatus(ctx context.Context) (bool, error) {
+	cl, err := p.client()
+	if err != nil {
+		return false, err
+	}
+	return cl.PowerStatus(ctx)
+}
 
 func (p powerControl) Power(ctx context.Context, action string) error {
 	return p.c.Do(ctx, power.Action(action))
@@ -46,6 +102,7 @@ func RunCommand(ctx context.Context, args []string) error {
 	proxyChain := fs.String("proxy", "", "comma-separated HTTP CONNECT proxy chain (host:port,...) used to reach the BMC")
 	singlePort := fs.String("singleport", "auto", "AMI single-port tunnel mode: auto (follow the jnlp -singleportenabled), on, or off")
 	legacyValidate := fs.Bool("legacy-validate", false, "use the older JViewer validation flow (type 21 + 324-byte validate packet, no keepalive); default: on when single-port mode is on")
+	powerMode := fs.String("power", "ipmi", "power control transport: ipmi (out-of-band RMCP+ chassis control) or ivtp (in-band over the KVM session, IVTP types 34/35/36)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -84,9 +141,20 @@ func RunCommand(ctx context.Context, args []string) error {
 	)
 
 	if (creds.Host != "" && creds.User != "" && creds.Password != "") || *jnlpFile != "" {
-		// Power control rides standard IPMI chassis control over RMCP+ (UDP 623),
-		// independent of the KVM video port.
-		control = powerControl{power.New(creds.Host, config.PortOr(623), creds.User, creds.Password)}
+		// Power control defaults to standard IPMI chassis control over
+		// RMCP+ (UDP 623), independent of the KVM video port. With
+		// -power ivtp it rides the KVM session instead (IVTP 34/35/36);
+		// the handler binds to the live client once connected.
+		var ivtpCtl *ivtpPowerControl
+		switch *powerMode {
+		case "ipmi":
+			control = powerControl{power.New(creds.Host, config.PortOr(623), creds.User, creds.Password)}
+		case "ivtp":
+			ivtpCtl = &ivtpPowerControl{}
+			control = ivtpCtl
+		default:
+			return fmt.Errorf("invalid -power value %q (want ipmi|ivtp)", *powerMode)
+		}
 		// Virtual media opens an AMI IUSB redirection per attach, backed by bytes
 		// the browser streams on demand (File.slice / WebUSB). It reuses the KVM
 		// client's web session for auth, so the live client is published to it once
@@ -107,7 +175,7 @@ func RunCommand(ctx context.Context, args []string) error {
 		go connectBMC(ctx, Options{
 			Host: creds.Host, Port: *port, TLS: *useTLS, TLSSet: flagSet["tls"], User: creds.User,
 			JNLPFile: *jnlpFile, Proxies: proxies, SinglePort: spMode, LegacyValidate: legacyPtr,
-		}, creds.Password, fsrc, late, vmCtl)
+		}, creds.Password, fsrc, late, vmCtl, ivtpCtl)
 	} else {
 		log.Printf("kvm: IPMI_USER/IPMI_PASSWORD not set — serving test pattern only")
 		src = rfb.NewTestPattern(ctx, 1024, 768)
@@ -120,7 +188,7 @@ func RunCommand(ctx context.Context, args []string) error {
 // connectBMC establishes the BMC session, wires decoded frames into fsrc and
 // builds the HID sink, publishing it through late for the RFB server. It also
 // publishes the live client to vmCtl so virtual media can reuse the web session.
-func connectBMC(ctx context.Context, opts Options, password string, fsrc *rfb.FrameSource, late *lateSink, vmCtl *vmediaControl) {
+func connectBMC(ctx context.Context, opts Options, password string, fsrc *rfb.FrameSource, late *lateSink, vmCtl *vmediaControl, ivtpCtl *ivtpPowerControl) {
 	c, err := Connect(ctx, opts, password)
 	if err != nil {
 		log.Printf("kvm: BMC connect failed: %v", err)
@@ -128,6 +196,9 @@ func connectBMC(ctx context.Context, opts Options, password string, fsrc *rfb.Fr
 	}
 	log.Printf("kvm: connected to BMC %s:%d, streaming video fragments", opts.Host, opts.Port)
 	vmCtl.setClient(c)
+	if ivtpCtl != nil {
+		ivtpCtl.setClient(c)
+	}
 
 	hid := NewSink(ctx, c, 1024, 768)
 	c.OnFrame = func(f *codec.Frame) {
