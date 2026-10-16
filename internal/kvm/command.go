@@ -3,7 +3,9 @@ package kvm
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
+	"strings"
 
 	"rd450x-console/internal/config"
 	"rd450x-console/internal/kvm/codec"
@@ -40,9 +42,30 @@ func RunCommand(ctx context.Context, args []string) error {
 	useTLS := fs.Bool("tls", true, "wrap the video socket in TLS (kvmsecure)")
 	listen := fs.String("listen", "127.0.0.1:6080", "local web server address")
 	noBrowser := fs.Bool("no-browser", false, "do not open a browser automatically")
+	jnlpFile := fs.String("jnlp", "", "load the session from a saved JViewer .jnlp file instead of web login (no password needed)")
+	proxyChain := fs.String("proxy", "", "comma-separated HTTP CONNECT proxy chain (host:port,...) used to reach the BMC")
+	singlePort := fs.String("singleport", "auto", "AMI single-port tunnel mode: auto (follow the jnlp -singleportenabled), on, or off")
+	legacyValidate := fs.Bool("legacy-validate", false, "use the older JViewer validation flow (type 21 + 324-byte validate packet, no keepalive); default: on when single-port mode is on")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// Which flags were explicitly set (unset flags defer to the BMC's own
+	// config carried in the session jnlp).
+	flagSet := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { flagSet[f.Name] = true })
+	spMode := ""
+	switch *singlePort {
+	case "auto":
+	case "on", "off":
+		spMode = *singlePort
+	default:
+		return fmt.Errorf("invalid -singleport value %q (want auto|on|off)", *singlePort)
+	}
+	var legacyPtr *bool
+	if flagSet["legacy-validate"] {
+		legacyPtr = legacyValidate
+	}
+	proxies := splitChain(*proxyChain)
 
 	// A cancellable child context so a noVNC disconnect (or signal) tears down
 	// both the web server and the BMC client — the latter's deferred Close()
@@ -60,7 +83,7 @@ func RunCommand(ctx context.Context, args []string) error {
 		vmediaCtl webui.VMediaController
 	)
 
-	if creds.Host != "" && creds.User != "" && creds.Password != "" {
+	if (creds.Host != "" && creds.User != "" && creds.Password != "") || *jnlpFile != "" {
 		// Power control rides standard IPMI chassis control over RMCP+ (UDP 623),
 		// independent of the KVM video port.
 		control = powerControl{power.New(creds.Host, config.PortOr(623), creds.User, creds.Password)}
@@ -82,7 +105,8 @@ func RunCommand(ctx context.Context, args []string) error {
 		src = fsrc
 		sink = late
 		go connectBMC(ctx, Options{
-			Host: creds.Host, Port: *port, TLS: *useTLS, User: creds.User,
+			Host: creds.Host, Port: *port, TLS: *useTLS, TLSSet: flagSet["tls"], User: creds.User,
+			JNLPFile: *jnlpFile, Proxies: proxies, SinglePort: spMode, LegacyValidate: legacyPtr,
 		}, creds.Password, fsrc, late, vmCtl)
 	} else {
 		log.Printf("kvm: IPMI_USER/IPMI_PASSWORD not set — serving test pattern only")
@@ -115,4 +139,19 @@ func connectBMC(ctx context.Context, opts Options, password string, fsrc *rfb.Fr
 	if err := c.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Printf("kvm: BMC session ended: %v", err)
 	}
+}
+
+// splitChain parses the -proxy flag into a list of host:port proxies.
+func splitChain(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

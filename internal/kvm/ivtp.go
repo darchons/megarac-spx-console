@@ -30,12 +30,14 @@ const (
 	opValidateVideo      uint16 = 18
 	opValidateVideoResp  uint16 = 19
 	opGetKeybdLED        uint16 = 20
+	opGetWebToken        uint16 = 21
 	opSessionAccepted    uint16 = 23
 	opMediaState         uint16 = 24
 	opVideoFragment      uint16 = 25
 	opSetMouseMode       uint16 = 28
 	opPowerStatus        uint16 = 34
 	opPowerControl       uint16 = 35
+	opPowerControlResp   uint16 = 36
 	opGetUserMacro       uint16 = 40
 	opKeepAlive          uint16 = 57
 	opConnectionComplete uint16 = 58

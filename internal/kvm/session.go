@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -23,6 +24,26 @@ var (
 	reCookie = regexp.MustCompile(`'SESSION_COOKIE'\s*:\s*'([^']*)'`)
 	reArg    = regexp.MustCompile(`<argument>([^<]*)</argument>`)
 )
+
+// LoadJNLPFile reads a JViewer launch file (.jnlp) from disk and returns its
+// parsed argument map and session, without any web login. This mirrors how
+// the real JViewer is normally launched — the web UI hands the browser a
+// jnlp whose -kvmtoken/-webcookie pair is already bound to an allocated
+// video session — and is the session source for BMCs where the user prefers
+// to launch from a saved file (or where only the file is available).
+// The file contains live session credentials; callers must not log it.
+func LoadJNLPFile(path string) (map[string]string, WebSession, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, WebSession{}, err
+	}
+	args := parseJNLPArgs(string(data))
+	token := args["kvmtoken"]
+	if token == "" {
+		return nil, WebSession{}, fmt.Errorf("jnlp %s: no -kvmtoken argument (%d args parsed)", path, len(args))
+	}
+	return args, WebSession{Token: token, Cookie: args["webcookie"]}, nil
+}
 
 // Login authenticates to the MegaRAC web UI and obtains a KVM video-session token:
 //
@@ -59,7 +80,21 @@ func Login(ctx context.Context, host, user, password string) (WebSession, error)
 //
 // The token/cookie values in the map are secrets — callers must not log them.
 func FetchLaunchArgs(ctx context.Context, host, user, password string) (map[string]string, string, error) {
+	return fetchLaunchArgs(ctx, host, user, password, nil)
+}
+
+// fetchLaunchArgs is FetchLaunchArgs with an optional CONNECT proxy chain
+// for reaching a BMC that is not directly routable.
+func fetchLaunchArgs(ctx context.Context, host, user, password string, proxies []string) (map[string]string, string, error) {
 	hc := &http.Client{Timeout: 15 * time.Second}
+	if len(proxies) > 0 {
+		dial := chainDialer(proxies)
+		hc.Transport = &http.Transport{
+			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+				return dial(network, addr)
+			},
+		}
+	}
 	base := "http://" + host
 
 	// Step 1: create web session.
@@ -171,6 +206,55 @@ func buildValidatePacket(token, clientIP, username, mac string) []byte {
 	putFixed(body[off:off+userField], username)
 	off += userField
 	putFixed(body[off:off+macField], mac)
+	return buf
+}
+
+// buildWebTokenPacket assembles the IVTP type=21 GET_WEB_TOKEN packet the
+// legacy JViewer client sends immediately before the validate packet in
+// jnlp/standalone mode: an 8-byte header (size = cookie length) followed by
+// the raw web-session cookie bytes, unpadded. Older BMCs use it to bind the
+// video connection to the web session before session validation proper.
+func buildWebTokenPacket(cookie string) []byte {
+	h := header{Type: opGetWebToken, Size: uint32(len(cookie))}
+	buf := make([]byte, HeaderSize+len(cookie))
+	copy(buf, h.marshal())
+	copy(buf[HeaderSize:], cookie)
+	return buf
+}
+
+// buildLegacyValidatePacket assembles the type=18 VALIDATE_VIDEO_SESSION
+// packet exactly as older JViewer builds (e.g. app 1.261.3, ASRock Rack
+// MegaRAC) send it — see JViewerApp.OnsendWebsessionToken:
+//
+//   - body is 324 bytes: token-type byte (0 = web session token), a 130-byte
+//     token block (type byte + 129-byte zero-padded token), a 65-byte
+//     zero-padded client-IP field, and a 129-byte zero-padded username field;
+//   - the header's size field carries 332 — the total packet size including
+//     the header, a quirk of the Java client (every other IVTP packet counts
+//     payload only). The BMC special-cases type 18 to a fixed-size body, and
+//     matching the quirk byte-for-byte is the conservative choice;
+//   - unlike the newer flow, the caller sends RESUME_REDIRECTION (6)
+//     immediately after this packet rather than waiting for the type=19
+//     response, and no client MAC field exists in this build.
+func buildLegacyValidatePacket(token, clientIP, username string) []byte {
+	const (
+		totalSize  = 332 // header + body, the value written into the size field
+		tokenField = 130 // type byte + token
+		ipField    = 65
+		userField  = 129
+	)
+	h := header{Type: opValidateVideo, Size: totalSize}
+	buf := make([]byte, totalSize)
+	copy(buf, h.marshal())
+
+	body := buf[HeaderSize:]
+	off := 0
+	body[off] = 0 // WEB_SESSION_TOKEN
+	putFixed(body[off+1:off+tokenField], token)
+	off += tokenField
+	putFixed(body[off:off+ipField], clientIP)
+	off += ipField
+	putFixed(body[off:off+userField], username)
 	return buf
 }
 

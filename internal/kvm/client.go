@@ -37,58 +37,151 @@ type Client struct {
 	webToken  string            // STOKEN, reused for virtual-media auth
 	webArgs   map[string]string // parsed jnlp args (vmedia ports, vmsecure)
 
+	legacy     bool // older JViewer validation flow (no keepalive/reconnect)
+	ownSession bool // we minted the web session, so Close logs it out
+
 	OnFrame FrameFunc // optional; invoked on each decoded frame
 }
 
 // Options configure a KVM connection.
 type Options struct {
 	Host string
-	Port int  // video port, default 7582
+	Port int  // video port, default 7582 (single-port mode: the jnlp -kvmport)
 	TLS  bool // kvmsecure
 	User string
+
+	// TLSSet records whether TLS was explicitly chosen (command-line flag).
+	// When false and the session's jnlp carries a -kvmsecure argument, that
+	// argument decides instead — matching how JViewer follows the BMC config.
+	TLSSet bool
+
+	// JNLPFile, when set, loads the session from a saved JViewer .jnlp file
+	// instead of logging into the web UI (the password is then unused).
+	JNLPFile string
+
+	// Proxies is an optional chain of HTTP CONNECT proxies (host:port)
+	// used to reach the BMC when it is not directly routable.
+	Proxies []string
+
+	// SinglePort selects the AMI single-port tunnel mode: "" or "auto"
+	// follows the session jnlp's -singleportenabled argument; "on"/"off"
+	// force it either way.
+	SinglePort string
+
+	// LegacyValidate selects the older JViewer session-validation flow
+	// (type=21 web-token packet + 324-byte validate packet, resume sent
+	// immediately, no keepalive/reconnect packets). nil means: use it when
+	// single-port mode is active (the BMCs that need single-port mode ship
+	// the older client), otherwise use the modern flow.
+	LegacyValidate *bool
 }
 
-// Connect logs into the BMC web UI, opens the video socket, and completes the
-// IVTP handshake (validate → resume). The password is used only for the web
+// Connect obtains a web session (web login, or a saved jnlp file when
+// opts.JNLPFile is set), opens the video socket, and completes the IVTP
+// handshake (validate → resume). The password is used only for the web
 // login and is never stored or logged.
 func Connect(ctx context.Context, opts Options, password string) (*Client, error) {
-	if opts.Port == 0 {
-		opts.Port = 7582
+	// Session acquisition. FetchLaunchArgs (rather than Login) so we keep
+	// the full jnlp arg map: the virtual-media path reuses this session's
+	// token and needs the per-device ports and vmsecure flag carried in the
+	// same response.
+	var (
+		args       map[string]string
+		sess       WebSession
+		ownSession bool // true when we minted the session via web login
+	)
+	if opts.JNLPFile != "" {
+		var err error
+		args, sess, err = LoadJNLPFile(opts.JNLPFile)
+		if err != nil {
+			return nil, err
+		}
+		if opts.Host == "" {
+			opts.Host = args["hostname"] // the jnlp names its BMC
+		}
+		log.Printf("kvm: session loaded from jnlp file (token %d bytes)", len(sess.Token))
+	} else {
+		var cookie string
+		var err error
+		args, cookie, err = fetchLaunchArgs(ctx, opts.Host, opts.User, password, opts.Proxies)
+		if err != nil {
+			return nil, err
+		}
+		token := args["kvmtoken"]
+		if token == "" {
+			Logout(opts.Host, cookie)
+			return nil, fmt.Errorf("launch jnlp: no -kvmtoken in response (parsed %d args)", len(args))
+		}
+		webcookie := args["webcookie"]
+		if webcookie == "" {
+			webcookie = cookie
+		}
+		sess = WebSession{Token: token, Cookie: webcookie}
+		ownSession = true
+		log.Printf("kvm: web session established (token %d bytes)", len(token))
+	}
+	releaseSession := func() {
+		// Only log out sessions we minted; a session from a user's own
+		// jnlp file belongs to their browser session.
+		if ownSession {
+			Logout(opts.Host, sess.Cookie)
+		}
 	}
 
-	// FetchLaunchArgs (rather than Login) so we keep the full jnlp arg map: the
-	// virtual-media path reuses this session's token and needs the per-device ports
-	// and vmsecure flag carried in the same response.
-	args, cookie, err := FetchLaunchArgs(ctx, opts.Host, opts.User, password)
-	if err != nil {
-		return nil, err
+	// Resolve connection parameters from the session's jnlp config, the way
+	// JViewer itself does (explicit options still win).
+	singlePort := opts.SinglePort == "on" ||
+		(opts.SinglePort != "off" && args["singleportenabled"] == "1")
+	legacy := singlePort
+	if opts.LegacyValidate != nil {
+		legacy = *opts.LegacyValidate
 	}
-	token := args["kvmtoken"]
-	if token == "" {
-		Logout(opts.Host, cookie)
-		return nil, fmt.Errorf("launch jnlp: no -kvmtoken in response (parsed %d args)", len(args))
+	useTLS := opts.TLS
+	if !opts.TLSSet {
+		if v, ok := args["kvmsecure"]; ok {
+			useTLS = v == "1"
+		}
 	}
-	webcookie := args["webcookie"]
-	if webcookie == "" {
-		webcookie = cookie
+	port := opts.Port
+	switch {
+	case singlePort:
+		// In single-port mode the "KVM port" is the web port everything is
+		// tunnelled through (jnlp -kvmport, typically 80).
+		if p := portOr(args["kvmport"], 0); p > 0 {
+			port = p
+		} else if port == 0 {
+			port = 80
+		}
+	case port == 0:
+		port = 7582
 	}
-	sess := WebSession{Token: token, Cookie: webcookie}
-	log.Printf("kvm: web session established (token %d bytes)", len(token))
 
-	conn, err := dial(opts.Host, opts.Port, opts.TLS)
+	conn, err := dialProxied(opts.Host, port, useTLS, opts.Proxies)
 	if err != nil {
-		Logout(opts.Host, webcookie)
+		releaseSession()
 		return nil, fmt.Errorf("dial video port: %w", err)
+	}
+	br := bufio.NewReaderSize(conn, 1<<16)
+	if singlePort {
+		securePort := portOr(args["websecureport"], 443)
+		if err := singlePortHandshake(conn, br, opts.Host, securePort, sess.Cookie, "VIDEO"); err != nil {
+			conn.Close()
+			releaseSession()
+			return nil, err
+		}
+		log.Printf("kvm: single-port tunnel established (web port %d, secure port %d)", port, securePort)
 	}
 
 	c := &Client{
-		conn:      conn,
-		r:         bufio.NewReaderSize(conn, 1<<16),
-		dec:       codec.New(),
-		webHost:   opts.Host,
-		webCookie: webcookie,
-		webToken:  token,
-		webArgs:   args,
+		conn:       conn,
+		r:          br,
+		dec:        codec.New(),
+		webHost:    opts.Host,
+		webCookie:  sess.Cookie,
+		webToken:   sess.Token,
+		webArgs:    args,
+		legacy:     legacy,
+		ownSession: ownSession,
 	}
 
 	// Bound the handshake: after the TCP/TLS dial, a BMC that stops responding
@@ -98,7 +191,7 @@ func Connect(ctx context.Context, opts Options, password string) (*Client, error
 	conn.SetDeadline(time.Now().Add(dialTimeout))
 	if err := c.handshake(sess, opts.User); err != nil {
 		conn.Close()
-		Logout(opts.Host, webcookie)
+		releaseSession()
 		return nil, err
 	}
 	conn.SetDeadline(time.Time{})
@@ -120,6 +213,7 @@ func (c *Client) VMediaSession() (token string, args map[string]string) {
 }
 
 func (c *Client) handshake(sess WebSession, user string) error {
+	sentValidate := false // legacy flow: validate at most once
 	// The BMC handshake is reactive: on connect the card first sends
 	// SESSION_ACCEPTED (23) with the active-client list; only then does the client
 	// reply with VALIDATE_VIDEO_SESSION (18), and the card returns the validate
@@ -136,6 +230,28 @@ func (c *Client) handshake(sess WebSession, user string) error {
 				if _, err := c.r.Discard(int(h.Size)); err != nil {
 					return fmt.Errorf("read session-accepted body: %w", err)
 				}
+			}
+			if c.legacy {
+				// Older JViewer flow (JViewerApp.OnsendWebsessionToken):
+				// present the web-token packet (21) and the 324-byte
+				// validate packet (18), then send RESUME immediately —
+				// the type=19 verdict is still read and enforced below,
+				// but the legacy client does not wait for it first.
+				if sentValidate {
+					continue
+				}
+				sentValidate = true
+				if err := c.write(buildWebTokenPacket(sess.Cookie)); err != nil {
+					return fmt.Errorf("send web token: %w", err)
+				}
+				ip, _ := localAddrInfo(c.conn)
+				if err := c.write(buildLegacyValidatePacket(sess.Token, ip, user)); err != nil {
+					return fmt.Errorf("send validate (legacy): %w", err)
+				}
+				if err := c.sendHeader(opResumeRedirection, 0); err != nil {
+					return fmt.Errorf("send resume (legacy): %w", err)
+				}
+				continue
 			}
 			// With KVM reconnect enabled (oemfeatures & 32, which this BMC sets),
 			// JViewer sends a bodyless CONNECTION_COMPLETE (58) before the validate.
@@ -154,6 +270,23 @@ func (c *Client) handshake(sess WebSession, user string) error {
 			body := make([]byte, h.Size)
 			if _, err := io.ReadFull(c.r, body); err != nil {
 				return fmt.Errorf("read validate body: %w", err)
+			}
+			if c.legacy {
+				// Legacy verdict semantics (KVMClient.onValidateSession):
+				// 0 = invalid session, 2 = KVM disabled on the BMC,
+				// anything else = valid (and the header status carries
+				// our session id). RESUME was already sent.
+				if len(body) == 0 {
+					return fmt.Errorf("session rejected by BMC (empty validate response)")
+				}
+				switch body[0] {
+				case 0:
+					return fmt.Errorf("session rejected by BMC (invalid session)")
+				case 2:
+					return fmt.Errorf("session rejected by BMC (KVM disabled)")
+				}
+				log.Printf("kvm: video session validated (legacy, session id %d)", h.Status)
+				return nil
 			}
 			if len(body) == 0 || body[0] != 1 { // 1 = VALID_SESSION
 				return fmt.Errorf("session rejected by BMC (status %v)", body)
@@ -180,7 +313,9 @@ func (c *Client) handshake(sess WebSession, user string) error {
 // Run drives the read loop and a keep-alive ticker until ctx is cancelled or the
 // socket fails.
 func (c *Client) Run(ctx context.Context) error {
-	go c.keepAlive(ctx)
+	if !c.legacy {
+		go c.keepAlive(ctx)
+	}
 	defer c.Close()
 
 	errc := make(chan error, 1)
@@ -292,7 +427,9 @@ func (c *Client) write(b []byte) error {
 // Close tears down the socket and releases the BMC web session.
 func (c *Client) Close() error {
 	err := c.conn.Close()
-	Logout(c.webHost, c.webCookie)
+	if c.ownSession {
+		Logout(c.webHost, c.webCookie)
+	}
 	c.webCookie = ""
 	return err
 }
