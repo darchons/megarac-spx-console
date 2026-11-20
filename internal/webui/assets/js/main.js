@@ -2,23 +2,26 @@
 //
 // Loaded into an otherwise-pristine noVNC page via
 // <script type="module" src="rd450x/js/main.js"> (injected by webui.go before
-// </body>). It builds three control-bar entries that follow noVNC's own UI
+// </body>). It builds four control-bar entries that follow noVNC's own UI
 // conventions:
 //
 //   Power:         full chassis control (On / ACPI / Off / Reset / Cycle).
 //   Virtual Media: pick local images / WebUSB devices and mount them on the host;
 //                  cd/fd/hd can be mounted in parallel, each served on demand
 //                  (File.slice / WebUSB — never uploaded in full).
+//   Type:          prompt for text and send it to the host as keystrokes
+//                  ( capitals via Shift, line breaks as Enter ).
 //   Keyboard:      toggle physical-key (scancode) pass-through for international
 //                  layouts — patches noVNC's key path locally, no server traffic.
 //
-// Power and Virtual Media ride the out-of-band /control WebSocket, never the RFB
-// video socket, so a control command can't stall the framebuffer.
+// Power, Virtual Media and Type ride the out-of-band /control WebSocket, never
+// the RFB video socket, so a control command can't stall the framebuffer.
 
 import { installOutsideClose } from "./panel.js";
 import { connect } from "./control-socket.js";
 import * as power from "./power.js";
 import * as vmedia from "./vmedia.js";
+import * as typeText from "./type.js";
 import * as keyboard from "./keyboard.js";
 
 function init() {
@@ -32,6 +35,7 @@ function init() {
 
   power.build(container, before);
   vmedia.build(container, before);
+  typeText.build(container, before);
   keyboard.build(container, before);
 
   installOutsideClose();

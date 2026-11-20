@@ -96,7 +96,14 @@ func Serve(ctx context.Context, listen string, src rfb.Source, sink rfb.Sink, op
 		// Virtual-media read responses carry up to the IUSB 128 KiB max transfer, well
 		// over coder/websocket's 32 KiB default read limit — raise it or those frames fail.
 		c.SetReadLimit(maxControlFrame)
-		serveControl(r.Context(), c, control, vmedia)
+		// Typing rides the same HID sink as RFB keyboard input. Expose it only
+		// when a real BMC session is configured (a control or vmedia handler
+		// is present); in test-pattern mode keystrokes have nowhere to go.
+		var typer rfb.Sink
+		if control != nil || vmedia != nil {
+			typer = sink
+		}
+		serveControl(r.Context(), c, control, vmedia, typer)
 	})
 	mux.HandleFunc("/websockify", func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{

@@ -41,6 +41,40 @@ func TestUsageFor(t *testing.T) {
 	}
 }
 
+// TestASCIIToUsage pins the character → keystroke translation used by the
+// Type feature (and clipboard paste): capital letters must request Shift with
+// the lowercase letter's usage code, and both LF and CR must become Enter.
+func TestASCIIToUsage(t *testing.T) {
+	cases := []struct {
+		name      string
+		r         rune
+		wantUsage byte
+		wantShift bool
+		wantOK    bool
+	}{
+		{"lowercase a", 'a', 0x04, false, true},
+		{"capital A", 'A', 0x04, true, true},
+		{"capital Z", 'Z', 0x1d, true, true},
+		{"digit 1", '1', 0x1e, false, true},
+		{"shifted 1 (!)", '!', 0x1e, true, true},
+		{"space", ' ', 0x2c, false, true},
+		{"newline is Enter", '\n', 0x28, false, true},
+		{"carriage return is Enter", '\r', 0x28, false, true},
+		{"tab", '\t', 0x2b, false, true},
+		{"non-ASCII skipped", 'é', 0x00, false, false},
+		{"control char skipped", '\x01', 0x00, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			usage, shift, ok := asciiToUsage(c.r)
+			if usage != c.wantUsage || shift != c.wantShift || ok != c.wantOK {
+				t.Errorf("asciiToUsage(%q) = (%#x,%v,%v), want (%#x,%v,%v)",
+					c.r, usage, shift, ok, c.wantUsage, c.wantShift, c.wantOK)
+			}
+		})
+	}
+}
+
 func TestModBitFor(t *testing.T) {
 	cases := []struct {
 		name   string

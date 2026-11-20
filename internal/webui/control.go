@@ -5,14 +5,17 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
 	"rd450x-console/internal/kvm/vmedia"
+	"rd450x-console/internal/rfb"
 )
 
 // ControlHandler executes out-of-band console actions (power, …) issued from the
@@ -85,6 +88,11 @@ const browserOpTimeout = 30 * time.Second
 // or those frames silently fail and the host sees "no medium".
 const maxControlFrame = vmedia.WindowSize + 4096
 
+// maxTypeTextRunes bounds one Type request. The HID sink types each character
+// as a paced press/release pair, so this is a practical UI limit (commands,
+// credentials, short scripts), not a protocol limit.
+const maxTypeTextRunes = 8192
+
 // ctrlMsg is a JSON control command from the browser. Virtual-media sector data is
 // binary and handled separately (see docs/kvm-vmedia.md); this struct covers the
 // JSON control plane only.
@@ -95,6 +103,7 @@ type ctrlMsg struct {
 	Name     string `json:"name,omitempty"`
 	Size     int64  `json:"size,omitempty"`
 	Writable bool   `json:"writable,omitempty"`
+	Text     string `json:"text,omitempty"` // type: text to send as keystrokes
 }
 
 // ctrlReply is a JSON response to the browser.
@@ -126,6 +135,7 @@ type controlConn struct {
 	ws     *websocket.Conn
 	power  ControlHandler
 	vmedia VMediaController
+	typer  rfb.Sink
 
 	wmu sync.Mutex // serializes every write to ws
 
@@ -139,11 +149,11 @@ type controlConn struct {
 
 // serveControl runs one /control WebSocket until it closes or the parent context
 // is cancelled, then tears down any mounts it opened.
-func serveControl(parent context.Context, c *websocket.Conn, power ControlHandler, vm VMediaController) {
+func serveControl(parent context.Context, c *websocket.Conn, power ControlHandler, vm VMediaController, typer rfb.Sink) {
 	ctx, cancel := context.WithCancel(parent)
 	cc := &controlConn{
 		ctx: ctx, cancel: cancel, ws: c,
-		power: power, vmedia: vm,
+		power: power, vmedia: vm, typer: typer,
 		pending: map[uint32]chan vmResp{},
 		mounts:  map[string]Mount{},
 	}
@@ -214,6 +224,8 @@ func (cc *controlConn) handleJSON(data []byte) {
 		cc.handlePower(m)
 	case "power.status":
 		cc.handlePowerStatus()
+	case "type":
+		cc.handleType(m)
 	case "vmedia.attach":
 		cc.handleAttach(m)
 	case "vmedia.detach":
@@ -248,6 +260,39 @@ func (cc *controlConn) handlePowerStatus() {
 		return
 	}
 	cc.reply(&ctrlReply{Type: "power.status", OK: true, On: on})
+}
+
+func (cc *controlConn) handleType(m ctrlMsg) {
+	cc.reply(cc.typeText(m.Text))
+}
+
+// typeText validates one Type request and hands the text to the HID sink,
+// whose CutText path translates characters into keystrokes: capital letters
+// and shifted punctuation carry Shift, and each line break becomes Enter.
+// The text itself is never logged — it may be a password.
+func (cc *controlConn) typeText(text string) *ctrlReply {
+	if cc.typer == nil {
+		return &ctrlReply{Type: "type.result", Error: "typing unavailable (no BMC session)"}
+	}
+	text = normalizeTypeText(text)
+	if text == "" {
+		return &ctrlReply{Type: "type.result", Error: "enter text to type"}
+	}
+	n := utf8.RuneCountInString(text)
+	if n > maxTypeTextRunes {
+		return &ctrlReply{Type: "type.result", Error: "text too long (max 8192 characters)"}
+	}
+	log.Printf("control: typing %d characters as keystrokes", n)
+	cc.typer.CutText(text)
+	return &ctrlReply{Type: "type.result", OK: true}
+}
+
+// normalizeTypeText folds CRLF and lone CR line endings to LF, so one line
+// break in the prompt sends exactly one Enter keystroke (the HID layer maps
+// both CR and LF to Enter and would otherwise double-send for CRLF text).
+func normalizeTypeText(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	return strings.ReplaceAll(text, "\r", "\n")
 }
 
 func (cc *controlConn) handleAttach(m ctrlMsg) {
