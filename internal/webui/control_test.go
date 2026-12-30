@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -68,5 +69,98 @@ func TestTypeTextRejectsEmptyAndOverlong(t *testing.T) {
 	}
 	if sink.calls != 0 {
 		t.Errorf("sink got %d calls, want 0 for rejected text", sink.calls)
+	}
+}
+
+// fakePowerHandler is a plain ControlHandler with no BMC operations — the
+// IVTP power path's shape.
+type fakePowerHandler struct{}
+
+func (fakePowerHandler) Power(context.Context, string) error       { return nil }
+func (fakePowerHandler) PowerStatus(context.Context) (bool, error) { return true, nil }
+
+// fakeBMCHandler adds the IPMI-only BMC operations and records them.
+type fakeBMCHandler struct {
+	fakePowerHandler
+	resetCold   *bool
+	identifySec int
+	bootDevice  string
+	bootPersist bool
+}
+
+func (f *fakeBMCHandler) BMCReset(_ context.Context, cold bool) error {
+	f.resetCold = &cold
+	return nil
+}
+func (f *fakeBMCHandler) Identify(_ context.Context, seconds int) error {
+	f.identifySec = seconds
+	return nil
+}
+func (f *fakeBMCHandler) SetBootDevice(_ context.Context, device string, persist bool) error {
+	f.bootDevice, f.bootPersist = device, persist
+	return nil
+}
+
+func TestBMCActionDispatch(t *testing.T) {
+	fake := &fakeBMCHandler{}
+	cc := &controlConn{ctx: context.Background(), power: fake}
+
+	if rep := cc.bmcAction(ctrlMsg{Action: "cold-reset"}); !rep.OK {
+		t.Fatalf("cold-reset reply = %+v, want OK", rep)
+	}
+	if fake.resetCold == nil || !*fake.resetCold {
+		t.Errorf("BMCReset cold = %v, want true", fake.resetCold)
+	}
+	if rep := cc.bmcAction(ctrlMsg{Action: "warm-reset"}); !rep.OK {
+		t.Fatalf("warm-reset reply = %+v, want OK", rep)
+	}
+	if fake.resetCold == nil || *fake.resetCold {
+		t.Errorf("BMCReset cold = %v, want false", fake.resetCold)
+	}
+	if rep := cc.bmcAction(ctrlMsg{Action: "identify", Seconds: 30}); !rep.OK {
+		t.Fatalf("identify reply = %+v, want OK", rep)
+	}
+	if fake.identifySec != 30 {
+		t.Errorf("Identify seconds = %d, want 30", fake.identifySec)
+	}
+	if rep := cc.bmcAction(ctrlMsg{Action: "bogus"}); rep.OK || rep.Error == "" {
+		t.Errorf("bogus action reply = %+v, want a non-OK reply with an error", rep)
+	}
+}
+
+func TestBootDeviceDispatch(t *testing.T) {
+	fake := &fakeBMCHandler{}
+	cc := &controlConn{ctx: context.Background(), power: fake}
+
+	if rep := cc.bootDevice(ctrlMsg{Device: "pxe", Persist: true}); !rep.OK {
+		t.Fatalf("boot reply = %+v, want OK", rep)
+	}
+	if fake.bootDevice != "pxe" || !fake.bootPersist {
+		t.Errorf("SetBootDevice got (%q, %v), want (pxe, true)", fake.bootDevice, fake.bootPersist)
+	}
+}
+
+// TestBMCActionsRequireIPMIPath: on a power handler without the BMC
+// extension (IVTP mode) the actions are rejected and the capability the
+// toolbar keys its visibility on is absent.
+func TestBMCActionsRequireIPMIPath(t *testing.T) {
+	cc := &controlConn{ctx: context.Background(), power: fakePowerHandler{}}
+	if cc.bmcController() != nil {
+		t.Fatal("bmcController non-nil for a plain power handler")
+	}
+	if rep := cc.bmcAction(ctrlMsg{Action: "cold-reset"}); rep.OK || rep.Error == "" {
+		t.Errorf("cold-reset reply = %+v, want rejection", rep)
+	}
+	if rep := cc.bootDevice(ctrlMsg{Device: "bios"}); rep.OK || rep.Error == "" {
+		t.Errorf("boot reply = %+v, want rejection", rep)
+	}
+
+	cc.power = &fakeBMCHandler{}
+	if cc.bmcController() == nil {
+		t.Error("bmcController nil for an IPMI power handler")
+	}
+	cc.power = nil
+	if cc.bmcController() != nil {
+		t.Error("bmcController non-nil with no power handler")
 	}
 }

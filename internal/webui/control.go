@@ -30,6 +30,21 @@ type ControlHandler interface {
 	PowerStatus(ctx context.Context) (on bool, err error)
 }
 
+// BMCController is the optional IPMI-only extension of ControlHandler: BMC
+// reset, chassis identify, and boot device override have no IVTP equivalent,
+// so only the IPMI power path implements it. The toolbar hides these controls
+// unless the handler implements this interface (signalled to the browser via
+// the ipmi flag on power.status replies), and the server rejects the actions
+// when it doesn't.
+type BMCController interface {
+	// BMCReset restarts the management controller (cold = full reset).
+	BMCReset(ctx context.Context, cold bool) error
+	// Identify blinks the chassis identify LED for seconds (0 = off).
+	Identify(ctx context.Context, seconds int) error
+	// SetBootDevice sets the boot override ("default"|"pxe"|"disk"|"cd"|"bios").
+	SetBootDevice(ctx context.Context, device string, persist bool) error
+}
+
 // VMediaController attaches a browser-backed virtual-media device to the host.
 // The browser supplies the medium's bytes on demand (File.slice / WebUSB) via the
 // backing's ReadAt/WriteAt, which ride the same /control WebSocket; the controller
@@ -103,7 +118,10 @@ type ctrlMsg struct {
 	Name     string `json:"name,omitempty"`
 	Size     int64  `json:"size,omitempty"`
 	Writable bool   `json:"writable,omitempty"`
-	Text     string `json:"text,omitempty"` // type: text to send as keystrokes
+	Text     string `json:"text,omitempty"`    // type: text to send as keystrokes
+	Device   string `json:"device,omitempty"`  // boot: default|pxe|disk|cd|bios
+	Persist  bool   `json:"persist,omitempty"` // boot: apply to every boot
+	Seconds  int    `json:"seconds,omitempty"` // bmc identify duration
 }
 
 // ctrlReply is a JSON response to the browser.
@@ -113,6 +131,7 @@ type ctrlReply struct {
 	Action string `json:"action,omitempty"`
 	Kind   string `json:"kind,omitempty"`
 	On     bool   `json:"on,omitempty"`
+	IPMI   bool   `json:"ipmi,omitempty"` // power.status: BMC (IPMI-only) controls available
 	State  string `json:"state,omitempty"`
 	Error  string `json:"error,omitempty"`
 }
@@ -224,6 +243,10 @@ func (cc *controlConn) handleJSON(data []byte) {
 		cc.handlePower(m)
 	case "power.status":
 		cc.handlePowerStatus()
+	case "bmc":
+		cc.handleBMC(m)
+	case "boot":
+		cc.handleBoot(m)
 	case "type":
 		cc.handleType(m)
 	case "vmedia.attach":
@@ -254,12 +277,73 @@ func (cc *controlConn) handlePowerStatus() {
 		cc.reply(&ctrlReply{Type: "power.status", Error: "unavailable"})
 		return
 	}
+	// The ipmi flag tells the toolbar whether the IPMI-only BMC controls
+	// (BMC reset, identify, boot override) exist on this power path; the
+	// panel keeps them hidden unless it is set.
+	_, ipmi := cc.power.(BMCController)
 	on, err := cc.power.PowerStatus(cc.ctx)
 	if err != nil {
-		cc.reply(&ctrlReply{Type: "power.status", Error: err.Error()})
+		cc.reply(&ctrlReply{Type: "power.status", IPMI: ipmi, Error: err.Error()})
 		return
 	}
-	cc.reply(&ctrlReply{Type: "power.status", OK: true, On: on})
+	cc.reply(&ctrlReply{Type: "power.status", OK: true, On: on, IPMI: ipmi})
+}
+
+// bmcController returns the IPMI-only BMC operations, or nil when the power
+// path doesn't provide them (IVTP mode, or no BMC credentials).
+func (cc *controlConn) bmcController() BMCController {
+	bmc, _ := cc.power.(BMCController)
+	return bmc
+}
+
+func (cc *controlConn) handleBMC(m ctrlMsg) {
+	cc.reply(cc.bmcAction(m))
+}
+
+// bmcAction runs one BMC operation: "cold-reset", "warm-reset", or "identify".
+func (cc *controlConn) bmcAction(m ctrlMsg) *ctrlReply {
+	bmc := cc.bmcController()
+	if bmc == nil {
+		return &ctrlReply{Type: "bmc.result", Action: m.Action,
+			Error: "BMC operations require the IPMI power path (-power ipmi)"}
+	}
+	var err error
+	switch m.Action {
+	case "cold-reset":
+		err = bmc.BMCReset(cc.ctx, true)
+	case "warm-reset":
+		err = bmc.BMCReset(cc.ctx, false)
+	case "identify":
+		err = bmc.Identify(cc.ctx, m.Seconds)
+	default:
+		return &ctrlReply{Type: "bmc.result", Action: m.Action, Error: "unknown BMC action: " + m.Action}
+	}
+	if err != nil {
+		log.Printf("control: bmc %s failed: %v", m.Action, err)
+		return &ctrlReply{Type: "bmc.result", Action: m.Action, Error: err.Error()}
+	}
+	log.Printf("control: bmc %s issued", m.Action)
+	return &ctrlReply{Type: "bmc.result", Action: m.Action, OK: true}
+}
+
+func (cc *controlConn) handleBoot(m ctrlMsg) {
+	cc.reply(cc.bootDevice(m))
+}
+
+// bootDevice sets the boot device override (next boot, or every boot when
+// persist is set).
+func (cc *controlConn) bootDevice(m ctrlMsg) *ctrlReply {
+	bmc := cc.bmcController()
+	if bmc == nil {
+		return &ctrlReply{Type: "boot.result", Action: m.Device,
+			Error: "boot override requires the IPMI power path (-power ipmi)"}
+	}
+	if err := bmc.SetBootDevice(cc.ctx, m.Device, m.Persist); err != nil {
+		log.Printf("control: boot device %s (persist=%v) failed: %v", m.Device, m.Persist, err)
+		return &ctrlReply{Type: "boot.result", Action: m.Device, Error: err.Error()}
+	}
+	log.Printf("control: boot device %s set (persist=%v)", m.Device, m.Persist)
+	return &ctrlReply{Type: "boot.result", Action: m.Device, OK: true}
 }
 
 func (cc *controlConn) handleType(m ctrlMsg) {

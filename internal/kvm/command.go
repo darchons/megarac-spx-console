@@ -82,6 +82,20 @@ func (p powerControl) PowerStatus(ctx context.Context) (bool, error) {
 	return p.c.Status(ctx)
 }
 
+// The IPMI power path also provides the BMC operations (webui.BMCController);
+// the IVTP handler deliberately does not, so the toolbar hides them there.
+func (p powerControl) BMCReset(ctx context.Context, cold bool) error {
+	return p.c.BMCReset(ctx, cold)
+}
+
+func (p powerControl) Identify(ctx context.Context, seconds int) error {
+	return p.c.Identify(ctx, seconds)
+}
+
+func (p powerControl) SetBootDevice(ctx context.Context, device string, persist bool) error {
+	return p.c.SetBootDevice(ctx, device, persist)
+}
+
 // RunCommand implements `rd450x-console kvm`.
 //
 // It starts a local web server hosting the embedded noVNC client and acts as the

@@ -87,6 +87,78 @@ func (c *Controller) Do(ctx context.Context, action Action) error {
 	return nil
 }
 
+// BMCReset restarts the management controller itself (IPMI MC cold/warm
+// reset), not the host. A cold reset is the full restart that clears a wedged
+// KVM capture pipeline; warm restarts only the BMC firmware. The host keeps
+// running, but every BMC session — including this console's video — drops
+// while the card reboots.
+func (c *Controller) BMCReset(ctx context.Context, cold bool) error {
+	client, cleanup, err := c.session(ctx)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if cold {
+		err = client.ColdReset(ctx)
+	} else {
+		err = client.WarmReset(ctx)
+	}
+	if err != nil {
+		kind := "warm"
+		if cold {
+			kind = "cold"
+		}
+		return fmt.Errorf("bmc %s reset: %w", kind, err)
+	}
+	return nil
+}
+
+// Identify blinks the chassis identify LED for the given number of seconds
+// (0 turns it off).
+func (c *Controller) Identify(ctx context.Context, seconds int) error {
+	if seconds < 0 || seconds > 255 {
+		return fmt.Errorf("identify seconds %d out of range (0-255)", seconds)
+	}
+	client, cleanup, err := c.session(ctx)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if _, err := client.ChassisIdentify(ctx, uint8(seconds), false); err != nil {
+		return fmt.Errorf("chassis identify: %w", err)
+	}
+	return nil
+}
+
+// bootDevices maps the toolbar's boot-device names onto IPMI boot device
+// selectors. "default" clears any override (no override).
+var bootDevices = map[string]ipmi.BootDeviceSelector{
+	"default": ipmi.BootDeviceSelectorNoOverride,
+	"pxe":     ipmi.BootDeviceSelectorForcePXE,
+	"disk":    ipmi.BootDeviceSelectorForceHardDrive,
+	"cd":      ipmi.BootDeviceSelectorForceCDROM,
+	"bios":    ipmi.BootDeviceSelectorForceBIOSSetup,
+}
+
+// SetBootDevice sets the boot device override for the next boot, or for every
+// boot when persist is set. The boot type is EFI: the MegaRAC/SPX boards this
+// console targets are UEFI firmware.
+func (c *Controller) SetBootDevice(ctx context.Context, device string, persist bool) error {
+	sel, ok := bootDevices[device]
+	if !ok {
+		return fmt.Errorf("unknown boot device %q", device)
+	}
+	client, cleanup, err := c.session(ctx)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if err := client.SetBootDevice(ctx, sel, ipmi.BIOSBootTypeEFI, persist); err != nil {
+		return fmt.Errorf("set boot device %s: %w", device, err)
+	}
+	return nil
+}
+
 // Status reports whether the host is currently powered on.
 func (c *Controller) Status(ctx context.Context) (bool, error) {
 	client, cleanup, err := c.session(ctx)
