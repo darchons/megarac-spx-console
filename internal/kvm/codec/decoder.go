@@ -144,7 +144,7 @@ func (d *Decoder) Decode(frame []byte) (*Frame, error) {
 	if err != nil {
 		return nil, err
 	}
-	if h.destX <= 0 || h.destY <= 0 || h.destX > maxResolution || h.destY > maxResolution {
+	if h.destX <= 0 || h.destY <= 0 || h.destX > maxWidth || h.destY > maxHeight {
 		return nil, fmt.Errorf("kvm/codec: bad resolution %dx%d", h.destX, h.destY)
 	}
 
@@ -171,7 +171,14 @@ func (d *Decoder) Decode(frame []byte) (*Frame, error) {
 	return out, nil
 }
 
-const maxResolution = 1500 // Decoder.MAX_X/Y_RESOLUTION
+// Frame size limits follow JVVideo.MAX_X/Y_RESOLUTION (1920x1200, the
+// AST2400 capture ceiling), not the SOC Decoder's 1500x1500: BMCs stream
+// full 1920x1080 when the host modesets it, and buffers here are sized
+// dynamically from the frame header.
+const (
+	maxWidth  = 1920
+	maxHeight = 1200
+)
 
 // makeIntArray ports SOCJVVideo.MakeIntArray: pad to a multiple of 4 bytes,
 // then pack little-endian into uint32 words.

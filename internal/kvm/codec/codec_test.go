@@ -224,3 +224,36 @@ func TestSetQuantizationTable(t *testing.T) {
 		t.Fatalf("quant byte 100 -> %d want 100", out[zigzag[1]])
 	}
 }
+
+// TestDecodeResolutionLimits pins the frame size cap at JVVideo's
+// 1920x1200 (AST2400 capture ceiling), not the SOC Decoder's 1500x1500:
+// BMCs stream full 1920x1080 when the host modesets it.
+func TestDecodeResolutionLimits(t *testing.T) {
+	frame := func(w, h int) []byte {
+		b := make([]byte, videoHeaderSize)
+		b[13] = byte(w)
+		b[14] = byte(w >> 8)
+		b[15] = byte(h)
+		b[16] = byte(h >> 8)
+		return b
+	}
+	for _, tc := range []struct {
+		w, h int
+		ok   bool
+	}{
+		{800, 600, true},
+		{1920, 1080, true},
+		{1920, 1200, true},
+		{1921, 1080, false},
+		{1920, 1201, false},
+		{0, 600, false},
+	} {
+		_, err := New().Decode(frame(tc.w, tc.h))
+		if tc.ok && err != nil {
+			t.Errorf("Decode(%dx%d) err = %v, want nil", tc.w, tc.h, err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("Decode(%dx%d) err = nil, want bad resolution", tc.w, tc.h)
+		}
+	}
+}
