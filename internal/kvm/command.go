@@ -139,10 +139,9 @@ func RunCommand(ctx context.Context, args []string) error {
 	}
 	proxies := splitChain(*proxyChain)
 
-	// A cancellable child context so a noVNC disconnect (or signal) tears down
-	// both the web server and the BMC client — the latter's deferred Close()
-	// releases the card's web session. Without this, closing the browser tab
-	// would orphan the video/web session on the BMC.
+	// A cancellable child context so a signal tears down both the web server
+	// and the BMC client. A noVNC disconnect only releases the BMC session
+	// (see sessionDemand); the bridge keeps serving for the next viewer.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -153,6 +152,7 @@ func RunCommand(ctx context.Context, args []string) error {
 		sink      rfb.Sink
 		control   webui.ControlHandler
 		vmediaCtl webui.VMediaController
+		demand    *sessionDemand
 	)
 
 	if (creds.Host != "" && creds.User != "" && creds.Password != "") || *jnlpFile != "" {
@@ -187,7 +187,8 @@ func RunCommand(ctx context.Context, args []string) error {
 		late := newLateSink()
 		src = fsrc
 		sink = late
-		go connectBMC(ctx, Options{
+		demand = newSessionDemand()
+		go connectBMC(ctx, demand, Options{
 			Host: creds.Host, Port: *port, TLS: *useTLS, TLSSet: flagSet["tls"], User: creds.User,
 			JNLPFile: *jnlpFile, Proxies: proxies, SinglePort: spMode, LegacyValidate: legacyPtr,
 		}, creds.Password, fsrc, late, vmCtl, ivtpCtl)
@@ -197,7 +198,11 @@ func RunCommand(ctx context.Context, args []string) error {
 		sink = rfb.NopSink()
 	}
 
-	return webui.Serve(ctx, *listen, src, sink, !*noBrowser, cancel, control, vmediaCtl)
+	var onActive, onIdle func()
+	if demand != nil {
+		onActive, onIdle = demand.acquire, demand.release
+	}
+	return webui.Serve(ctx, *listen, src, sink, !*noBrowser, onActive, onIdle, control, vmediaCtl)
 }
 
 // Reconnect backoff bounds for connectBMC: BMCs wedge and recover (or get
@@ -219,29 +224,115 @@ func nextBackoff(cur time.Duration) time.Duration {
 	return cur
 }
 
+// sessionDemand gates the BMC session on viewer presence: the session is
+// held only while a noVNC viewer is connected (plus webui's idle grace), so
+// an unwatched bridge doesn't squat on the card's tiny session pool — and
+// releasing it doesn't exit the process, so no supervisor restart cycle.
+type sessionDemand struct {
+	mu      sync.Mutex
+	want    bool
+	changed chan struct{} // closed+replaced on every state change
+	cancel  context.CancelFunc
+}
+
+func newSessionDemand() *sessionDemand {
+	return &sessionDemand{changed: make(chan struct{})}
+}
+
+func (d *sessionDemand) signalLocked() {
+	close(d.changed)
+	d.changed = make(chan struct{})
+}
+
+// acquire marks a viewer present; connectBMC (re)connects if needed.
+func (d *sessionDemand) acquire() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.want {
+		d.want = true
+		d.signalLocked()
+	}
+}
+
+// release marks the last viewer gone and cancels any live session, whose
+// deferred Close logs out a self-minted web session.
+func (d *sessionDemand) release() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.want {
+		d.want = false
+		d.signalLocked()
+	}
+	if d.cancel != nil {
+		d.cancel()
+		d.cancel = nil
+	}
+}
+
+func (d *sessionDemand) wanted() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.want
+}
+
+// wait blocks until a viewer wants the session or ctx ends.
+func (d *sessionDemand) wait(ctx context.Context) bool {
+	for {
+		d.mu.Lock()
+		want, changed := d.want, d.changed
+		d.mu.Unlock()
+		if want {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-changed:
+		}
+	}
+}
+
+// sessionCtx derives the per-session context release() cancels. If demand
+// was already released, the returned context is cancelled up front.
+func (d *sessionDemand) sessionCtx(parent context.Context) context.Context {
+	ctx, cancel := context.WithCancel(parent)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.want {
+		d.cancel = cancel
+	} else {
+		cancel()
+	}
+	return ctx
+}
+
 // connectBMC establishes the BMC session, wires decoded frames into fsrc and
 // builds the HID sink, publishing it through late for the RFB server. It also
 // publishes the live client to vmCtl so virtual media can reuse the web session.
 // Connect failures and session drops retry with backoff until ctx ends; while
 // disconnected, input is discarded and vmedia/IVTP report not-ready.
-func connectBMC(ctx context.Context, opts Options, password string, fsrc *rfb.FrameSource, late *lateSink, vmCtl *vmediaControl, ivtpCtl *ivtpPowerControl) {
+func connectBMC(ctx context.Context, demand *sessionDemand, opts Options, password string, fsrc *rfb.FrameSource, late *lateSink, vmCtl *vmediaControl, ivtpCtl *ivtpPowerControl) {
 	backoff := reconnectMinBackoff
 	for {
+		if !demand.wait(ctx) {
+			return
+		}
+		sctx := demand.sessionCtx(ctx)
 		start := time.Now()
-		c, err := Connect(ctx, opts, password)
+		c, err := Connect(sctx, opts, password)
 		if err == nil {
 			log.Printf("kvm: connected to BMC %s:%d, streaming video fragments", opts.Host, opts.Port)
 			vmCtl.setClient(c)
 			if ivtpCtl != nil {
 				ivtpCtl.setClient(c)
 			}
-			hid := NewSink(ctx, c, 1024, 768)
+			hid := NewSink(sctx, c, 1024, 768)
 			c.OnFrame = func(f *codec.Frame) {
 				fsrc.Update(f.W, f.H, f.Pix)
 				hid.SetFrameSize(f.W, f.H)
 			}
 			late.set(hid)
-			err = c.Run(ctx) // defers Close: logs out a self-minted web session
+			err = c.Run(sctx) // defers Close: logs out a self-minted web session
 			late.set(rfb.NopSink())
 			vmCtl.setClient(nil)
 			if ivtpCtl != nil {
@@ -250,10 +341,19 @@ func connectBMC(ctx context.Context, opts Options, password string, fsrc *rfb.Fr
 			if ctx.Err() != nil {
 				return
 			}
+			if !demand.wanted() {
+				log.Printf("kvm: BMC session released (no viewer)")
+				backoff = reconnectMinBackoff
+				continue
+			}
 			log.Printf("kvm: BMC session ended: %v", err)
 		} else {
 			if ctx.Err() != nil {
 				return
+			}
+			if !demand.wanted() {
+				backoff = reconnectMinBackoff
+				continue
 			}
 			log.Printf("kvm: BMC connect failed: %v", err)
 		}

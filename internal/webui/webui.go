@@ -20,10 +20,10 @@ import (
 	"rd450x-console/internal/rfb"
 )
 
-// shutdownGrace is how long the bridge waits after the last noVNC session ends
-// before tearing itself down. It lets a page reload (a disconnect immediately
-// followed by a reconnect) keep the bridge — and the BMC session — alive.
-const shutdownGrace = 5 * time.Second
+// idleGrace is how long the bridge waits after the last noVNC session ends
+// before reporting idle. It lets a page reload (a disconnect immediately
+// followed by a reconnect) keep the BMC session alive.
+const idleGrace = 5 * time.Second
 
 // novnc is a git submodule (novnc/noVNC, pinned to v1.5.0). Run
 // `git submodule update --init` after cloning so these files exist at build
@@ -51,15 +51,16 @@ const injectSnippet = `<link rel="stylesheet" href="rd450x/inject.css">` +
 // Serve starts the web server on listen, serving noVNC and a /websockify RFB
 // endpoint backed by src/sink. It blocks until ctx is cancelled.
 //
-// onDisconnect, if non-nil, is invoked once a connected noVNC session ends
-// (the browser tab is closed or navigates away). The caller uses it to tear the
-// whole bridge down — cancelling ctx so the BMC client closes and releases its
-// web session — instead of leaving an orphaned video/web session on the card.
+// onActive, if non-nil, is invoked when the first noVNC session connects;
+// onIdle, if non-nil, once the last session has been gone for idleGrace (the
+// tab was closed, not reloaded). The caller uses them to hold the BMC session
+// only while someone is watching — releasing the card's tiny session pool
+// when idle — without exiting; the web server keeps serving either way.
 //
 // control, if non-nil, backs the power actions on the /control WebSocket; vmedia,
 // if non-nil, backs virtual-media attach/detach on the same socket. A nil handler
 // disables its respective actions (e.g. the test-pattern mode with no credentials).
-func Serve(ctx context.Context, listen string, src rfb.Source, sink rfb.Sink, openBrowser bool, onDisconnect func(), control ControlHandler, vmedia VMediaController) error {
+func Serve(ctx context.Context, listen string, src rfb.Source, sink rfb.Sink, openBrowser bool, onActive, onIdle func(), control ControlHandler, vmedia VMediaController) error {
 	sub, err := fs.Sub(novncFiles, "novnc")
 	if err != nil {
 		return err
@@ -70,7 +71,7 @@ func Serve(ctx context.Context, listen string, src rfb.Source, sink rfb.Sink, op
 	}
 
 	// Track live noVNC sessions so a closed tab (no reconnect within the grace
-	// period) tears the bridge down, while a page reload does not.
+	// period) reports idle, while a page reload does not.
 	var (
 		connMu     sync.Mutex
 		activeConn int
@@ -116,14 +117,19 @@ func Serve(ctx context.Context, listen string, src rfb.Source, sink rfb.Sink, op
 		}
 		defer c.CloseNow()
 
-		// Session starting: cancel any pending idle-shutdown.
+		// Session starting: cancel any pending idle report; first viewer
+		// re-acquires the BMC session.
 		connMu.Lock()
 		activeConn++
+		first := activeConn == 1
 		if graceTimer != nil {
 			graceTimer.Stop()
 			graceTimer = nil
 		}
 		connMu.Unlock()
+		if first && onActive != nil {
+			onActive()
+		}
 
 		connCtx := r.Context()
 		nc := websocket.NetConn(connCtx, c, websocket.MessageBinary)
@@ -133,21 +139,19 @@ func Serve(ctx context.Context, listen string, src rfb.Source, sink rfb.Sink, op
 		}
 
 		// Session ended. If nothing reconnects within the grace period (i.e. the
-		// tab was closed, not reloaded), tear the bridge down so we don't leak
-		// the BMC video/web session (the card's session pool is tiny).
-		if onDisconnect == nil {
-			return
-		}
+		// tab was closed, not reloaded), report idle so the caller releases
+		// the BMC video/web session (the card's session pool is tiny) while
+		// the bridge itself keeps serving.
 		connMu.Lock()
 		activeConn--
-		if activeConn == 0 {
-			graceTimer = time.AfterFunc(shutdownGrace, func() {
+		if activeConn == 0 && onIdle != nil {
+			graceTimer = time.AfterFunc(idleGrace, func() {
 				connMu.Lock()
 				idle := activeConn == 0
 				connMu.Unlock()
 				if idle {
-					log.Printf("webui: noVNC idle for %s — shutting down bridge and releasing BMC session", shutdownGrace)
-					onDisconnect()
+					log.Printf("webui: noVNC idle for %s — releasing BMC session", idleGrace)
+					onIdle()
 				}
 			})
 		}
