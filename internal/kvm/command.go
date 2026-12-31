@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"rd450x-console/internal/config"
 	"rd450x-console/internal/kvm/codec"
@@ -199,30 +200,73 @@ func RunCommand(ctx context.Context, args []string) error {
 	return webui.Serve(ctx, *listen, src, sink, !*noBrowser, cancel, control, vmediaCtl)
 }
 
+// Reconnect backoff bounds for connectBMC: BMCs wedge and recover (or get
+// cold-reset) on their own schedule, so a failed handshake or dropped
+// session retries indefinitely instead of leaving a dead console.
+const (
+	reconnectMinBackoff = 2 * time.Second
+	reconnectMaxBackoff = 60 * time.Second
+	// A session that stayed up at least this long resets the backoff;
+	// instant drops keep backing off so a refusing BMC isn't hammered.
+	reconnectResetAfter = 30 * time.Second
+)
+
+// nextBackoff doubles cur up to the cap.
+func nextBackoff(cur time.Duration) time.Duration {
+	if cur *= 2; cur > reconnectMaxBackoff {
+		return reconnectMaxBackoff
+	}
+	return cur
+}
+
 // connectBMC establishes the BMC session, wires decoded frames into fsrc and
 // builds the HID sink, publishing it through late for the RFB server. It also
 // publishes the live client to vmCtl so virtual media can reuse the web session.
+// Connect failures and session drops retry with backoff until ctx ends; while
+// disconnected, input is discarded and vmedia/IVTP report not-ready.
 func connectBMC(ctx context.Context, opts Options, password string, fsrc *rfb.FrameSource, late *lateSink, vmCtl *vmediaControl, ivtpCtl *ivtpPowerControl) {
-	c, err := Connect(ctx, opts, password)
-	if err != nil {
-		log.Printf("kvm: BMC connect failed: %v", err)
-		return
-	}
-	log.Printf("kvm: connected to BMC %s:%d, streaming video fragments", opts.Host, opts.Port)
-	vmCtl.setClient(c)
-	if ivtpCtl != nil {
-		ivtpCtl.setClient(c)
-	}
-
-	hid := NewSink(ctx, c, 1024, 768)
-	c.OnFrame = func(f *codec.Frame) {
-		fsrc.Update(f.W, f.H, f.Pix)
-		hid.SetFrameSize(f.W, f.H)
-	}
-	late.set(hid)
-
-	if err := c.Run(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("kvm: BMC session ended: %v", err)
+	backoff := reconnectMinBackoff
+	for {
+		start := time.Now()
+		c, err := Connect(ctx, opts, password)
+		if err == nil {
+			log.Printf("kvm: connected to BMC %s:%d, streaming video fragments", opts.Host, opts.Port)
+			vmCtl.setClient(c)
+			if ivtpCtl != nil {
+				ivtpCtl.setClient(c)
+			}
+			hid := NewSink(ctx, c, 1024, 768)
+			c.OnFrame = func(f *codec.Frame) {
+				fsrc.Update(f.W, f.H, f.Pix)
+				hid.SetFrameSize(f.W, f.H)
+			}
+			late.set(hid)
+			err = c.Run(ctx) // defers Close: logs out a self-minted web session
+			late.set(rfb.NopSink())
+			vmCtl.setClient(nil)
+			if ivtpCtl != nil {
+				ivtpCtl.setClient(nil)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("kvm: BMC session ended: %v", err)
+		} else {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("kvm: BMC connect failed: %v", err)
+		}
+		if time.Since(start) >= reconnectResetAfter {
+			backoff = reconnectMinBackoff
+		}
+		log.Printf("kvm: reconnecting to BMC in %s", backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = nextBackoff(backoff)
 	}
 }
 
